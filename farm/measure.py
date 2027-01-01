@@ -1,5 +1,5 @@
-"""The two jobs of the farm: checking a catalog and measuring a suite."""
-import hashlib
+"""The two jobs of the farm: checking the cards of a set and measuring a suite."""
+import fcntl
 import json
 import random
 import shutil
@@ -10,7 +10,8 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from . import junit
+from . import cards, junit
+from .cards import same_text
 from .model import Change, FarmError, Project, Suite
 from .report import summarize, to_markdown
 from .system import Running, StartFailed, checkout, shell
@@ -21,63 +22,105 @@ PROBE_TIMEOUT = 90
 Say = Callable[[str], None]
 
 
-def choose(changes: tuple[Change, ...], seed: int, count: int | None = None, kinds=(), conditions=(), ids=()) -> list[Change]:
+def choose(changes: tuple[Change, ...], seed: int, count: int | None = None, types=(), ids=()) -> list[Change]:
     """Mutations in an order that depends on the seed, then harmless changes: they are always there, unless ids are given."""
     if unknown := set(ids) - {change.id for change in changes}:
         raise FarmError(f"No such changes: {', '.join(sorted(unknown))}")
+    if unknown := set(types) - {change.type for change in changes}:
+        raise FarmError(f"No mutations of the type: {', '.join(sorted(unknown))}")
     if ids:
         return [change for change in changes if change.id in ids]
-    fits = [c for c in changes if not c.harmless and (not kinds or c.kind in kinds) and (not conditions or c.condition in conditions)]
+    fits = [change for change in changes if not change.harmless and (not types or change.type in types)]
     random.Random(seed).shuffle(fits)
     return fits[:count] + [change for change in changes if change.harmless]
 
 
-def catalog_version(project: Project) -> str:
-    digest = hashlib.sha256()
-    for path in sorted(project.folder.rglob("*")):
-        if path.is_file() and "__pycache__" not in path.parts:
-            digest.update(str(path.relative_to(project.folder)).encode() + b"\0" + path.read_bytes() + b"\0")
-    return digest.hexdigest()[:10]
+def read_proofs(project: Project) -> dict[str, str]:
+    path = project.set_folder / "verified.json"
+    return json.loads(path.read_text()) if path.is_file() else {}
 
 
-def _probe(running: Running, probe: Path) -> object:
-    env = {**running.visible_env(), "PYTHONPATH": str(running.project.folder / "probes"), "PYTHONDONTWRITEBYTECODE": "1"}
+def _write_proof(project: Project, change: Change, proven: bool) -> None:
+    # Several verifies can work on different changes of one set at the same time.
+    with (project.set_folder / "cards.md").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        proofs = read_proofs(project)
+        proofs.pop(change.id, None)
+        if proven:
+            proofs[change.id] = project.fingerprint(change)
+        (project.set_folder / "verified.json").write_text(json.dumps(proofs, indent=2, sort_keys=True) + "\n")
+
+
+def split_ready(project: Project) -> tuple[tuple[Change, ...], list[str]]:
+    """What may be measured, and why the others may not."""
+    proofs = read_proofs(project)
+    ready, left_out = [], []
+    for change in project.changes:
+        if not change.card.enabled:
+            left_out.append(f"{change.id} is switched off")
+        elif proofs.get(change.id) != project.fingerprint(change):
+            left_out.append(f"{change.id} is not verified, or has changed since")
+        else:
+            ready.append(change)
+    return tuple(ready), left_out
+
+
+def _probe(running: Running, probe: Path) -> str:
+    """What the application does, in the words of the card."""
+    shared = str(running.project.folder / "probes")
+    env = {**running.visible_env(), "PYTHONPATH": shared, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1"}
     with tempfile.TemporaryDirectory() as folder:
         code, output = shell(f'"{sys.executable}" "{probe}"', Path(folder), env, PROBE_TIMEOUT)
+    if code != 0 or not output.strip():
+        raise FarmError(f"The probe of {probe.parent.name} does not work: {output[-800:] or 'no answer'}")
+    return " ".join(output.split())
+
+
+def _try(running: Running, probe: Path) -> str:
     try:
-        if code == 0:
-            return json.loads(output)
-    except ValueError:
-        pass
-    raise FarmError(f"The probe of {probe.parent.name} does not work: {output[-800:] or 'timeout'}")
+        return _probe(running, probe)
+    except FarmError as error:
+        return f"({error})"
+
+
+def _problem(change: Change, clean: dict[str, str], now: dict[str, str]) -> str:
+    """Why the card is not true. Empty when it is."""
+    if change.harmless:
+        differ = [name for name in now if now[name] != clean[name]]
+        return f"changes the answer of {', '.join(differ)}" if differ else ""
+    for name, seen in ((cards.CLEAN, clean[change.id]), (cards.BROKEN, now[change.id])):
+        if not same_text(change.card.fields[name], seen):
+            return f"{name}\n    card: {change.card.fields[name]}\n    real: {seen}"
+    return ""
 
 
 def verify(project: Project, changes: list[Change], say: Say) -> bool:
-    """Every mutation has to start and to change the answer of its probe. A harmless change changes no answer at all."""
+    """Starts the project with and without every change and compares what it does with the card.
+
+    A change that passes is written into verified.json, only such ones are measured.
+    """
     probes = {change.id: change.probe for change in project.changes if change.probe}
     needed = probes if any(change.harmless for change in changes) else {change.id: change.probe for change in changes}
     with Running(project) as running:
-        clean = {name: _probe(running, probe) for name, probe in needed.items()}
-        if changing := [name for name, probe in needed.items() if _probe(running, probe) != clean[name]]:
-            raise FarmError(f"Probes answer differently on the same version: {', '.join(changing)}")
-    say(f"clean  {len(clean)} probes give the same answer twice")
-    good = True
+        clean = {name: _try(running, probe) for name, probe in needed.items()}
+        shaky = {name for name, probe in needed.items() if _try(running, probe) != clean[name]}
+    failed = []
     for change in changes:
-        try:
-            with Running(project, change) as running:
-                mine = probes if change.harmless else {change.id: change.probe}
-                answers = {name: _probe(running, probe) for name, probe in mine.items()}
-        except (StartFailed, FarmError) as error:
-            good = False
-            say(f"{change.id}  FAILED: {error}")
-            continue
-        differ = [name for name in answers if answers[name] != clean[name]]
-        if change.harmless:
-            say(f"{change.id}  " + (f"FAILED: changes the answer of {', '.join(differ)}" if differ else "ok, changes nothing"))
+        if change.id in shaky:
+            problem = "the probe answers differently on the same version"
         else:
-            say(f"{change.id}  " + (f"ok, {json.dumps(clean[change.id])} became {json.dumps(answers[change.id])}" if differ else "FAILED: changes nothing"))
-        good &= bool(differ) != change.harmless
-    return good
+            mine = {name: probe for name, probe in probes.items() if name not in shaky} if change.harmless else {change.id: change.probe}
+            try:
+                with Running(project, change) as running:
+                    now = {name: _try(running, probe) for name, probe in mine.items()}
+                problem = _problem(change, clean, now)
+            except (StartFailed, FarmError) as error:
+                problem = str(error)
+        if problem:
+            failed.append(change.id)
+        _write_proof(project, change, proven=not problem)
+        say(f"{change.id}  " + (f"FAILED: {problem}" if problem else "ok, the card is true"))
+    return not failed
 
 
 class Tests:
@@ -149,12 +192,12 @@ def _measure_one(tests: Tests, project: Project, base: Baseline, change: Change)
 
 
 def measure(project: Project, suite: Suite, changes: list[Change], seed: int, clean_runs: int, results: Path, say: Say) -> Path:
-    target = results / f"{suite.name}-{datetime.now():%Y%m%d-%H%M%S}"
+    target = results / f"{suite.name}-{datetime.now():%Y%m%d-%H%M%S-%f}"
     logs = target / "logs"
     logs.mkdir(parents=True)
     head = {
-        "suite": suite.name, "project": project.name, "seed": seed, "project_commit": project.commit,
-        "suite_commit": suite.commit, "catalog": catalog_version(project),
+        "suite": suite.name, "project": project.name, "set": int(project.set), "set_version": project.version(), "seed": seed,
+        "project_commit": project.commit, "suite_commit": suite.commit,
     }
     with tempfile.TemporaryDirectory(prefix="farm-tests-") as folder:
         tests = Tests(suite, Path(folder), logs)

@@ -64,5 +64,5 @@ def judge(change: Change, base: Baseline, first: Report, second: Report | None) 
     if change.harmless:
         return Verdict("false_alarm", tuple(sorted(repeated)))
     named = frozenset(req for name in repeated for req in first[name].requirements)
-    reason = "unknown" if not named else "confirmed" if named & set(change.requirements) else "other"
+    reason = "unknown" if not named else "confirmed" if named & set(change.card.requirements) else "other"
     return Verdict("caught", tuple(sorted(repeated)), reason)

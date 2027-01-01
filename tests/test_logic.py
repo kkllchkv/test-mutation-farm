@@ -3,14 +3,15 @@ import pytest
 from farm import junit
 from farm.junit import Result
 from farm.measure import choose
-from farm.model import Change, FarmError, expand, load_project
+from farm.cards import Card
+from farm.model import Change, FarmError, expand
 from farm.report import interval, summarize, to_markdown
 from farm.verdict import Verdict, baseline, failures, is_complete, judge
 
 
-def change(id="M1", harmless=False, **fields):
-    defaults = {} if harmless else {"requirements": ("BR-1",), "kind": "logic", "condition": "ordinary"}
-    return Change(id=id, title=id, harmless=harmless, patch=None, **{**defaults, **fields})
+def change(id="M1", type="logic", rule="BR-1: text", control="нет"):
+    fields = {} if id.startswith("N") else {"Тип": type, "Правило": rule, "Контрольная": control, "Хороший автотест": f"good {id}"}
+    return Change(Card(id, id, fields), patch=None)
 
 
 def report(**statuses):
@@ -46,13 +47,13 @@ def test_verdict_of_a_mutation(first, second, outcome, reason):
 
 def test_a_test_of_another_requirement_is_named_so():
     failed = report(a="passed", budget="failed")
-    assert judge(change(requirements=("BR-2",)), BASE, failed, failed).reason == "other"
+    assert judge(change(rule="BR-2: text"), BASE, failed, failed).reason == "other"
 
 
 def test_verdict_of_a_harmless_change():
     failed = report(a="failed", budget="passed")
-    assert judge(change(harmless=True), BASE, failed, failed).outcome == "false_alarm"
-    assert judge(change(harmless=True), BASE, report(a="passed", budget="passed"), None).outcome == "quiet"
+    assert judge(change("N1"), BASE, failed, failed).outcome == "false_alarm"
+    assert judge(change("N1"), BASE, report(a="passed", budget="passed"), None).outcome == "quiet"
 
 
 def test_a_run_without_a_stable_test_is_not_complete():
@@ -84,7 +85,7 @@ def test_a_broken_report_is_no_report(tmp_path, text):
     assert junit.read(tmp_path / "missing.xml") is None
 
 
-CATALOG = (*(change(f"M{i}") for i in range(8)), change("K1", kind="ui", condition="preparation"), change("N1", harmless=True))
+CATALOG = (*(change(f"M{i}") for i in range(8)), change("K1", type="ui"), change("N1"))
 
 
 def test_choice_repeats_with_the_seed_and_keeps_harmless_changes():
@@ -94,9 +95,10 @@ def test_choice_repeats_with_the_seed_and_keeps_harmless_changes():
     assert any(picked != [c.id for c in choose(CATALOG, seed, 3)] for seed in range(5))
 
 
-def test_choice_by_kind_condition_and_id():
-    assert [c.id for c in choose(CATALOG, 1, kinds=["ui"])] == ["K1", "N1"]
-    assert [c.id for c in choose(CATALOG, 1, conditions=["preparation"])] == ["K1", "N1"]
+def test_choice_by_type_and_id():
+    assert [c.id for c in choose(CATALOG, 1, types=["ui"])] == ["K1", "N1"]
+    with pytest.raises(FarmError, match="other"):
+        choose(CATALOG, 1, types=["other"])
     assert [c.id for c in choose(CATALOG, 1, ids=["M2"])] == ["M2"]
     with pytest.raises(FarmError, match="M99"):
         choose(CATALOG, 1, ids=["M99"])
@@ -107,26 +109,28 @@ def test_interval():
     assert interval(0, 5)[0] == 0 and interval(5, 5)[1] == 100
 
 
-HEAD = {"suite": "s", "project": "p", "seed": 1, "project_commit": "c", "suite_commit": "", "catalog": "x"}
+HEAD = {"suite": "s", "project": "p", "seed": 1, "project_commit": "c", "suite_commit": "", "set": 1, "set_version": "x"}
 TESTS = {"stable": ["a"], "unstable": [], "broken": [], "requirements": []}
 
 
 def test_report_counts_only_what_has_a_result_and_hides_control_mutations():
     data = summarize(HEAD, TESTS, [
         (change("M1"), Verdict("caught", ("a",), "confirmed")),
-        (change("M2", requirements=("BR-2",)), Verdict("missed")),
+        (change("M2", rule="BR-2: text"), Verdict("missed")),
         (change("M3"), Verdict("start_failed")),
-        (change("SECRET", requirements=("BR-9",), kind="hidden", control=True), Verdict("missed")),
-        (change("N1", harmless=True), Verdict("false_alarm", ("a",))),
+        (change("SECRET", rule="BR-9: text", type="hidden", control="да"), Verdict("missed")),
+        (change("N1"), Verdict("false_alarm", ("a",))),
     ])
     assert data["mutations"] == {"caught": 1, "total": 3}
     assert data["control"] == {"caught": 0, "total": 1}
-    assert data["by_kind"] == {"logic": {"caught": 1, "total": 2}}
+    assert data["by_type"] == {"logic": {"caught": 1, "total": 2}}
     assert data["unprotected"] == ["BR-2"]
     assert data["harmless"] == {"false_alarms": 1, "total": 1}
     text = to_markdown(data)
     for hidden in ("SECRET", "BR-9", "hidden"):
         assert hidden not in text and hidden not in str(data)
+    # The advice is only about what was missed.
+    assert "good M2" in text and "good M1" not in text
 
 
 def test_expand(monkeypatch):
@@ -136,13 +140,3 @@ def test_expand(monkeypatch):
     assert expand("x:${FARM_PORT:-8}") == "x:8"
     with pytest.raises(FarmError, match="FARM_PORT"):
         expand("${FARM_PORT}")
-
-
-def test_a_mutation_without_a_probe_is_refused(tmp_path):
-    (tmp_path / "project.yaml").write_text("{repo: r, commit: c, start: s, stop: s, urls: {}, ready: u}")
-    folder = tmp_path / "changes" / "M1"
-    folder.mkdir(parents=True)
-    (folder / "change.patch").write_text("")
-    (folder / "change.yaml").write_text("{title: t, harmless: false, requirements: [BR-1], kind: k, condition: ordinary}")
-    with pytest.raises(FarmError, match="probe"):
-        load_project(tmp_path)

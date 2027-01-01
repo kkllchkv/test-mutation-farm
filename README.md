@@ -36,15 +36,43 @@ see the mutations.
 **Control mutations** are in the report as one number, without names. When the tests are improved after a report, this
 number shows whether they became better or were fitted to the known mutations.
 
-**What it takes to notice** a mutation is a part of its description:
+## Cards
 
-| Value | The test has to |
-|---|---|
-| `ordinary` | Do what the requirement says with any usual data |
-| `special-value` | Use one certain value: a border, a moment of time, a wrong input |
-| `preparation` | Make a special state first or go through several steps |
+A person manages the mutations by reading cards, not code. The cards of one set are in one Markdown file, in Russian:
 
-When more than one fits, the last one is taken.
+```markdown
+# Набор 1
+
+- **Версия проекта:** `abc1234`
+- **Заказ:** пять мутаций на границы и права доступа
+
+## M01. Бесплатная доставка на границе
+
+- **Статус:** включена
+- **Тип:** граничные значения
+- **Правило:** BR-CART-04: от 50 долларов доставка бесплатная
+- **Действие:** собрать корзину ровно на 50 долларов
+- **Исправное приложение:** доставка `0`
+- **Сломанное приложение:** доставка `5`
+- **Хороший автотест:** проверяет сумму ровно на границе
+```
+
+`farm verify` starts the project with and without the mutation and compares what it does with the lines "Исправное
+приложение" and "Сломанное приложение". A card that is not true does not get into a measurement. When the card, the
+patch, the probe or the way the project starts has changed, the card has to be verified again.
+
+What the farm cannot check: that "Действие" and "Правило" describe the same thing as the probe does. Someone has to
+read that.
+
+- `Статус: выключена` takes a mutation out of the measurements.
+- `Контрольная: да` makes it a control one.
+- `Тип` is a name from `types.yaml`. The farm gives it no meaning, it only counts the results of each type apart. To add
+  a type, add its name there.
+- A harmless change has an id with `N` and other lines: `Статус`, `Где`, `Было`, `Стало`, `Почему не ошибка`, `Какой тест
+  упадёт зря`, and `Надёжный тест`, which is optional.
+
+**Sets** are numbered. To compare two versions of the tests, measure both on the same set. To look for new gaps, make a
+new one: a person or an agent writes it, the farm only checks it.
 
 ## Install
 
@@ -66,38 +94,40 @@ For probes that open a browser:
 
 ## Use
 
-`--root` is the folder with `projects/` and `suites/`.
+`--root` is the folder with `types.yaml`, `projects/` and `suites/`.
 
 ```bash
-.venv/bin/farm --root ../mutation-farm list expenses-tracker
+.venv/bin/farm --root ../mutation-farm list expenses-tracker --set 1
 ```
 
 | Command | What it does |
 |---|---|
-| `farm list <project>` | Shows the catalog |
-| `farm verify <project>` | Checks that every mutation changes the project and no harmless change does |
-| `farm check <suite>` | Runs the suite on the clean version only |
-| `farm run <suite>` | Measures the suite, writes `results/<suite>-<time>/report.md` and `report.json` |
+| `farm new <project> --commit … --order …` | Makes an empty set with the next number |
+| `farm list <project> --set N` | Shows the cards and which of them are verified |
+| `farm verify <project> --set N` | Checks that every card is true and no harmless change changes anything |
+| `farm check <suite> --set N` | Runs the suite on the clean version only |
+| `farm run <suite> --set N` | Measures the suite, writes `results/<suite>-<time>/report.md` and `report.json` |
 
-`farm run` takes `--seed`, `--count`, `--kind`, `--condition`, `--ids` and `--clean-runs`. The same seed gives the same
-mutations in the same order.
+`farm run` takes `--seed`, `--count`, `--type`, `--ids` and `--clean-runs`. The same seed gives the same mutations in the
+same order.
 
 ## Add a project
 
 ```text
+types.yaml                the types of mutations, one list for all projects
 projects/<project>/
   project.yaml
   probes/                 shared code of the probes, optional
-  changes/<id>/
-    change.yaml           what it is
-    change.patch          git diff against the commit of project.yaml
-    probe.py              prints JSON that is different with the mutation, not needed for a harmless change
+  sets/001/
+    cards.md              all cards of the set and the commit of the project
+    verified.json         written by farm verify
+    M01/change.patch      git diff against this commit
+    M01/probe.py          does what the card says and prints one line, not needed for a harmless change
 ```
 
 ```yaml
 # project.yaml
 repo: https://github.com/someone/shop
-commit: abc1234
 prepare: []               # commands before the start, for example to make keys
 start: docker compose -p "$FARM_RUN_ID" up -d --build --wait
 stop: docker compose -p "$FARM_RUN_ID" down -v --rmi local
@@ -110,18 +140,6 @@ timeout: 600              # seconds for the preparation and the start
 
 Commands run in the copy of the project with `FARM_RUN_ID`, `FARM_SOURCE` (the copy) and `FARM_PROJECT` (this folder).
 Always use `-p "$FARM_RUN_ID"`: without it `down -v` can delete the data of the project you work on.
-
-```yaml
-# change.yaml of a mutation
-title: Exactly 100 items are refused
-harmless: false
-kind: logic               # any word, the report counts each one apart
-condition: special-value
-requirements: [BR-CART-04]
-control: false
-```
-
-A harmless change has only `title` and `harmless: true`.
 
 ## Add a suite
 
