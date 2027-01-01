@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mutation-farm"
+version = "0.1.0"
+description = "Changes a copy of a project, runs its autotests and measures what they catch"
+requires-python = ">=3.11"
+dependencies = ["pyyaml>=6"]
+
+[project.optional-dependencies]
+# "probes" is for the probes that open a browser.
+probes = ["playwright>=1.50"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+farm = "farm.cli:main"
+
+[tool.setuptools]
+packages = ["farm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
